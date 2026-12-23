@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import heapq
-from typing import AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from level2.models import BookSnapshot, Granularity, MarketEvent, PriceScale, SequenceScope
 from level2.providers.base import Capabilities, MarketDataProvider, SubscriptionResult
@@ -50,16 +50,22 @@ class ReplayProvider(MarketDataProvider):
     async def connect(self) -> None:
         granularity, scope = Granularity.MBP, SequenceScope.NONE
         first = True
+        shared: Dict[Tuple[str, str, str], Set[str]] = {}
         for path in self.paths:
             header, events = read_recording(path)
             self.headers.setdefault(header.symbol, header)
             snap = next(events)  # the reader guarantees a leading snapshot
             if first:
                 granularity, scope, first = snap.source.granularity, snap.source.sequence_scope, False
+            if snap.source.sequence_scope is SequenceScope.PER_CHANNEL:
+                key = (snap.source.provider, snap.source.venue, snap.source.channel)
+                shared.setdefault(key, set()).add(header.symbol)
             self.depth[header.symbol] = max(self.depth.get(header.symbol, 0), len(snap.bids), len(snap.asks))
-        if scope is SequenceScope.PER_CHANNEL and len(self.headers) > 1:
-            raise ValueError("per_channel recordings are written one file per symbol; their shared sequence "
-                             "order cannot be rebuilt reliably, so they are replayed one symbol at a time")
+        for (provider, venue, channel), symbols in shared.items():
+            if len(symbols) > 1:  # checked per file, so path order cannot hide a shared domain
+                raise ValueError(f"per_channel recordings are written one file per symbol; the shared sequence "
+                                 f"order of {sorted(symbols)} on {provider}/{venue}/{channel} cannot be rebuilt "
+                                 f"reliably, so they are replayed one symbol at a time")
         self._caps = Capabilities(granularity=granularity, max_depth=max(self.depth.values(), default=0),
                                   max_symbols=None, sequence_scope=scope, has_exchange_time=True,
                                   has_trade_aggressor=True, live=False)

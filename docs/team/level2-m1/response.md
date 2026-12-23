@@ -64,3 +64,12 @@
 - 第 1 条分歧：按负责人的方案，保持现在的设计。
 - 同意做第 3 轮审查，只复查第 2 轮剩下的问题和提交 `085f2ed` 里的修复。
 - 暂不合并。
+
+## 第 3 轮回应（2026-12-23）
+
+审查第 3 轮确认 6 条已解决（1、3、6、9、10、14）。剩下 2 条都确实存在，现已修复。每条都有先失败、后通过的测试，测试在 `tests/level2/test_l2_review_round3.py`。全部测试 365 个通过（用 `-X dev -W default` 运行）。3 条 ResourceWarning 和之前相同，来自故意模拟崩溃时留下的 `.partial` 文件。这些修复**没有再送审**，是否再审一轮由老板决定。
+
+| # | 结论 | 怎么改的 | 测试 |
+|---|---|---|---|
+| 2（同一通道的快照请求次数跨轮累积；第 3 次请求还没发出就记为放弃） | 已修复，这是第 2 轮修复引入的 | 每次事件处理完后，同一通道里所有已经恢复同步、并且有可用快照的股票，请求次数一起清零，不再只清当前这只。只有第 3 次请求的快照也不能用、又要第 4 次时，才记为放弃并写错误日志，每次连续失败只记一次 | `test_r3_2_retry_counts_reset_for_whole_domain_after_success`、`test_r3_2_no_abandonment_when_last_attempt_succeeds`、`test_r3_2_abandonment_reported_only_after_last_attempt_fails` |
+| 11（只检查第一个文件，换个文件顺序就能绕过拒绝） | 已修复 | 逐个文件读取第一条快照的序号范围，共用一套序号的文件按（数据源，交易所，通道）分组。只要有一组包含 2 只及以上股票就拒绝，和文件顺序无关。只有 1 只股票共用序号的通道，可以和按股票各自编号的文件一起回放 | `test_r3_11_shared_channel_files_refused_in_any_order`（两种顺序）、`test_r3_11_single_shared_channel_symbol_with_others_is_allowed` |

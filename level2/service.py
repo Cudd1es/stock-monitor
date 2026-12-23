@@ -132,21 +132,28 @@ class _Session:
         self.live = provider.capabilities().live
         self.awaiting_record_snapshot: Set[str] = set()
         self.requests: Dict[str, int] = {}
+        self.abandoned: Set[str] = set()
 
     async def _snapshot(self, symbol: str) -> BookSnapshot:
         return await _guard(self.provider.request_snapshot(symbol), self.stop, self.timeout_s, "snapshot request")
 
     async def _resync(self, symbol: str) -> None:
-        """Request a snapshot, at most MAX_SNAPSHOT_REQUESTS times until the symbol is in sync."""
+        """Request a snapshot, at most MAX_SNAPSHOT_REQUESTS times until the symbol's domain is in sync.
+
+        Counters are cleared in handle() once the whole domain is back in sync. A resync
+        asked for after the last request has already failed is where we give up.
+        """
         count = self.requests.get(symbol, 0)
         if count >= MAX_SNAPSHOT_REQUESTS:
+            if symbol not in self.abandoned:  # report once per episode
+                self.abandoned.add(symbol)
+                self.stats.snapshot_requests_abandoned[symbol] = \
+                    self.stats.snapshot_requests_abandoned.get(symbol, 0) + 1
+                log.error("giving up on snapshots after repeated failures; symbol stays unavailable",
+                          extra={"symbol": symbol, "provider": self.provider.name,
+                                 "attempts": MAX_SNAPSHOT_REQUESTS})
             return
         self.requests[symbol] = count + 1
-        if count + 1 == MAX_SNAPSHOT_REQUESTS:
-            # the last try; if it is unusable too, the symbol stays unavailable rather than looping
-            self.stats.snapshot_requests_abandoned[symbol] = self.stats.snapshot_requests_abandoned.get(symbol, 0) + 1
-            log.error("giving up on snapshots after repeated failures; symbol stays unavailable",
-                      extra={"symbol": symbol, "provider": self.provider.name, "attempts": MAX_SNAPSHOT_REQUESTS})
         await self.handle(await self._snapshot(symbol))
 
     async def handle(self, event: MarketEvent) -> None:
@@ -171,9 +178,12 @@ class _Session:
             if self.live:
                 await self._resync(symbol)
             # recorded sources replay their recorded resync snapshot instead
-        if not self.tracker.sequencer.is_resyncing(event.symbol) and self.tracker.quality(event.symbol, 0).status \
-                is not QualityStatus.UNAVAILABLE:
-            self.requests.pop(event.symbol, None)  # in sync again: allow future resyncs
+        for symbol in list(self.requests):
+            # a shared domain completes on its last snapshot, so clear every symbol that is in sync again
+            if not self.tracker.sequencer.is_resyncing(symbol) and self.tracker.quality(symbol, 0).status \
+                    is not QualityStatus.UNAVAILABLE:
+                del self.requests[symbol]
+                self.abandoned.discard(symbol)
 
 
 async def _close(provider: MarketDataProvider) -> None:
