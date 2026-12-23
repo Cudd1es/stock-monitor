@@ -203,3 +203,17 @@ def event_from_dict(d: Dict[str, Any]) -> MarketEvent:
         return Trade(symbol=symbol, time=time, price=Decimal(d["price"]), size=int(d["size"]),
                      aggressor=aggressor, source=source)
     raise ValueError(f"unknown event kind {kind!r}")
+
+
+@dataclass(frozen=True)
+class DataQuality:
+    status: QualityStatus
+    last_valid_book_ns: Optional[int]
+    last_event_age_ms: Optional[float]
+    gaps: int
+    duplicates_dropped: int
+    stale_epoch_dropped: int
+    book_issues: int
+    crossed_or_locked: int
+    sequence_mode: SequenceScope
+    notes: Tuple[str, ...] = ()
