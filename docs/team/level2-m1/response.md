@@ -73,3 +73,8 @@
 |---|---|---|---|
 | 2（同一通道的快照请求次数跨轮累积；第 3 次请求还没发出就记为放弃） | 已修复，这是第 2 轮修复引入的 | 每次事件处理完后，同一通道里所有已经恢复同步、并且有可用快照的股票，请求次数一起清零，不再只清当前这只。只有第 3 次请求的快照也不能用、又要第 4 次时，才记为放弃并写错误日志，每次连续失败只记一次 | `test_r3_2_retry_counts_reset_for_whole_domain_after_success`、`test_r3_2_no_abandonment_when_last_attempt_succeeds`、`test_r3_2_abandonment_reported_only_after_last_attempt_fails` |
 | 11（只检查第一个文件，换个文件顺序就能绕过拒绝） | 已修复 | 逐个文件读取第一条快照的序号范围，共用一套序号的文件按（数据源，交易所，通道）分组。只要有一组包含 2 只及以上股票就拒绝，和文件顺序无关。只有 1 只股票共用序号的通道，可以和按股票各自编号的文件一起回放 | `test_r3_11_shared_channel_files_refused_in_any_order`（两种顺序）、`test_r3_11_single_shared_channel_symbol_with_others_is_allowed` |
+
+## 老板决定（2026-12-23）
+
+- 同意对 `08f57cc` 做第 4 轮小范围审查：只审第 2、11 条是否解决，以及这次改动有没有引入新问题。
+- 第 4 轮结果：两条都已解决，没有发现新问题，审查没有提出新意见，负责人无需回应。完整回归测试由负责人在 `08f57cc` 上运行过，365 个通过。
