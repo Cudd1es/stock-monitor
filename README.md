@@ -279,14 +279,6 @@ Other implementation boundaries:
 - A missed schedule is not replayed as a backlog. After a run completes, the scheduler finds the next future slot.
 - There is no brokerage integration, order execution, portfolio accounting, or backtesting engine.
 
-## Level 2 order book (experimental, off by default)
-
-A separate, read-only collector under `level2/` reconstructs market-by-price order books from a provider, checks sequence gaps and duplicates, resynchronizes after gaps, and records gzip JSONL files that can be replayed. It currently runs on simulated data only; it does not affect the workflow, alerts or reports. See [docs/level2/m1.md](docs/level2/m1.md) (Chinese) for configuration, recording format and data quality states.
-
-```bash
-python -m level2.service --config config.yaml --seconds 30
-```
-
 ## Development
 
 Install pytest separately from the runtime dependencies, then run the unit tests:
