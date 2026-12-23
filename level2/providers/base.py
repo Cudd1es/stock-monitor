@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import AsyncIterator, List, Optional, Sequence, Tuple
 
-from level2.models import BookSnapshot, Granularity, MarketEvent, SequenceScope
+from level2.models import BookSnapshot, Granularity, MarketEvent, PriceScale, SequenceScope
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,12 @@ class MarketDataProvider(ABC):
     async def connect(self) -> None: ...
 
     @abstractmethod
-    async def subscribe(self, symbols: Sequence[str], depth: int) -> List[SubscriptionResult]: ...
+    async def subscribe(self, symbols: Sequence[str], depth: int) -> List[SubscriptionResult]:
+        """Subscribe; the stream must then start each accepted symbol with a snapshot."""
+
+    def price_scale(self, symbol: str) -> Optional[PriceScale]:
+        """The source's own price scale for a symbol, if it has one (e.g. a recording header)."""
+        return None
 
     @abstractmethod
     def events(self) -> AsyncIterator[MarketEvent]:

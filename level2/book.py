@@ -36,18 +36,27 @@ class OrderBook:
         self._sides: Dict[Side, Dict[int, int]] = {Side.BID: {}, Side.ASK: {}}
         self.last_valid_book_ns: Optional[int] = None
 
-    def apply_snapshot(self, snap: BookSnapshot) -> List[BookIssue]:
-        new: Dict[Side, Dict[int, int]] = {Side.BID: {}, Side.ASK: {}}
-        for side, levels in ((Side.BID, snap.bids), (Side.ASK, snap.asks)):
+    def check_snapshot(self, snap: BookSnapshot) -> List[BookIssue]:
+        """Issues that make apply_snapshot reject the whole snapshot."""
+        for levels in (snap.bids, snap.asks):
             for lv in levels:
                 if lv.size < 0:
                     return [BookIssue.NEGATIVE_SIZE]
                 try:
-                    ticks = self.scale.to_ticks(lv.price)
+                    self.scale.to_ticks(lv.price)
                 except PriceAlignmentError:
                     return [BookIssue.MISALIGNED_PRICE]
+        return []
+
+    def apply_snapshot(self, snap: BookSnapshot) -> List[BookIssue]:
+        rejected = self.check_snapshot(snap)
+        if rejected:
+            return rejected
+        new: Dict[Side, Dict[int, int]] = {Side.BID: {}, Side.ASK: {}}
+        for side, levels in ((Side.BID, snap.bids), (Side.ASK, snap.asks)):
+            for lv in levels:
                 if lv.size > 0:
-                    new[side][ticks] = lv.size
+                    new[side][self.scale.to_ticks(lv.price)] = lv.size
         self._sides = new
         return self._finish(snap.time.event_ns)
 

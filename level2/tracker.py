@@ -49,12 +49,23 @@ class BookTracker:
         self.scale = PriceScale(config.price_tick)
         self.sequencer = Sequencer(config.resync_buffer_max_events, config.resync_buffer_max_ms)
         self._books: Dict[str, OrderBook] = {}
+        self._scales: Dict[str, PriceScale] = {}
         self._counters: Dict[str, _Counters] = {}
 
     def book(self, symbol: str) -> OrderBook:
         if symbol not in self._books:
-            self._books[symbol] = OrderBook(symbol, self.scale, self.config.depth)
+            scale = self._scales.get(symbol, self.scale)
+            self._books[symbol] = OrderBook(symbol, scale, self.config.depth)
         return self._books[symbol]
+
+    def set_scale(self, symbol: str, scale: PriceScale) -> None:
+        """Use a symbol-specific price scale (e.g. from a recording header)."""
+        self._scales[symbol] = scale
+        if symbol in self._books and self._books[symbol].scale != scale:
+            self._books[symbol] = OrderBook(symbol, scale, self.config.depth)  # needs a new snapshot
+
+    def begin_epoch(self, epoch: int) -> None:
+        self.sequencer.begin_epoch(epoch)
 
     def _c(self, symbol: str) -> _Counters:
         return self._counters.setdefault(symbol, _Counters())
@@ -66,6 +77,14 @@ class BookTracker:
         c = self._c(event.symbol)
         c.scope = event.source.sequence_scope
         c.last_event_ns = event.time.event_ns
+        if isinstance(event, BookSnapshot) and event.time.connection_epoch >= self.sequencer.min_epoch:
+            rejected = self.book(event.symbol).check_snapshot(event)
+            if rejected:
+                # an unusable snapshot never counts as synchronization; ask for another
+                c.book_issues += len(rejected)
+                self.sequencer.register(event.symbol, event.source)
+                again = frozenset({event.symbol}) if self.sequencer.is_resyncing(event.symbol) else frozenset()
+                return TrackerOutcome(resync_symbols=again)
         out = self.sequencer.process(event)
         if out.dropped == "duplicate":
             c.duplicates += 1

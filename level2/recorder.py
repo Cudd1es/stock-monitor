@@ -2,13 +2,16 @@
 
 Layout: <root>/<YYYY-MM-DD>/<SYMBOL>.jsonl.gz. Line 1 is a header; every file
 starts with a snapshot so it can be replayed on its own. Files are written as
-`<name>.partial` and renamed only when closed, so readers never see a file
-that is still being written. A crash leaves a `.partial`; recover_partial()
-salvages its complete lines on request.
+`<name>.partial` (created exclusively) and published only when closed, with a
+hard link that fails instead of overwriting an existing file. Readers never
+see a file that is still being written. The writer flushes every
+`flush_every` events so a crash leaves a `.partial` whose complete lines
+recover_partial() can salvage on request. abort() closes without publishing.
 """
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import os
 import zlib
@@ -22,6 +25,7 @@ from level2.models import BookSnapshot, MarketEvent, PriceScale, RunMode, event_
 
 FORMAT_VERSION = 1
 PARTIAL = ".partial"
+RECOVERING = ".recovering"
 _READ_ERRORS = (EOFError, OSError, zlib.error, UnicodeDecodeError)
 
 
@@ -60,18 +64,31 @@ class _OpenFile:
     day: str
     final: str
     handle: IO[str]
+    raw: IO[bytes]
+    since_flush: int = 0
+
+
+def _publish_no_overwrite(src: str, dst: str) -> None:
+    """Give `src` the name `dst` unless `dst` already exists; then drop `src`."""
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise RecordingError(f"{dst} already exists; refusing to overwrite (kept {src})")
+    os.remove(src)
 
 
 class Recorder:
     def __init__(self, root: str, provider: str, run_mode: RunMode, simulated: bool, scale: PriceScale,
-                 tz: str = "America/New_York"):
+                 tz: str = "America/New_York", flush_every: int = 1000):
         self.root = root
         self.provider = provider
         self.run_mode = run_mode
         self.simulated = simulated
         self.scale = scale
         self.tz = ZoneInfo(tz)
+        self.flush_every = flush_every
         self.skipped_before_snapshot: Dict[str, int] = {}
+        self.late_dropped: Dict[str, int] = {}  # events older than the file already open
         self._open: Dict[str, _OpenFile] = {}
 
     def __enter__(self) -> "Recorder":
@@ -88,7 +105,11 @@ class Recorder:
         has no snapshot yet; the caller should request one."""
         day = self._day(event)
         current = self._open.get(event.symbol)
-        if current is not None and current.day != day:
+        if current is not None and day < current.day:
+            # a late event from a day whose file is already closed: never reopen or reorder files
+            self.late_dropped[event.symbol] = self.late_dropped.get(event.symbol, 0) + 1
+            return True
+        if current is not None and day > current.day:
             self._publish(event.symbol)
             current = None
         if current is None:
@@ -96,34 +117,74 @@ class Recorder:
                 self.skipped_before_snapshot[event.symbol] = self.skipped_before_snapshot.get(event.symbol, 0) + 1
                 return False
             current = self._start(event.symbol, day)
-        current.handle.write(_dumps(event_to_dict(event)))
+        try:
+            current.handle.write(_dumps(event_to_dict(event)))
+            current.since_flush += 1
+            if current.since_flush >= self.flush_every:
+                current.handle.flush()
+                current.since_flush = 0
+        except OSError as e:
+            raise RecordingError(f"{current.final}{PARTIAL}: write failed: {e}") from e
         return True
 
     def _start(self, symbol: str, day: str) -> _OpenFile:
         final = os.path.join(self.root, day, f"{symbol}.jsonl.gz")
-        if os.path.exists(final) or os.path.exists(final + PARTIAL):
-            raise RecordingError(f"{final} (or its .partial) already exists; refusing to overwrite")
-        os.makedirs(os.path.dirname(final), exist_ok=True)
-        handle = gzip.open(final + PARTIAL, "wt", encoding="utf-8")
+        if os.path.exists(final):
+            raise RecordingError(f"{final} already exists; refusing to overwrite")
+        try:
+            os.makedirs(os.path.dirname(final), exist_ok=True)
+            raw = open(final + PARTIAL, "xb")  # exclusive: a second writer fails here
+        except FileExistsError:
+            raise RecordingError(f"{final}{PARTIAL} already exists (another writer, or a crash to recover)")
+        except OSError as e:
+            raise RecordingError(f"{final}{PARTIAL}: cannot create: {e}") from e
+        handle = io.TextIOWrapper(gzip.GzipFile(fileobj=raw, mode="wb"), encoding="utf-8")
         header = RecordingHeader(FORMAT_VERSION, self.provider, symbol, day, self.scale.tick, self.run_mode,
                                  self.simulated)
         handle.write(_dumps(header.to_dict()))
-        opened = _OpenFile(day, final, handle)
+        opened = _OpenFile(day, final, handle, raw)
         self._open[symbol] = opened
         return opened
 
+    @staticmethod
+    def _close_handles(f: _OpenFile) -> None:
+        try:
+            f.handle.close()
+        finally:
+            f.raw.close()
+
     def _publish(self, symbol: str) -> None:
         f = self._open.pop(symbol)
-        f.handle.close()
-        os.replace(f.final + PARTIAL, f.final)
+        try:
+            self._close_handles(f)
+        except OSError as e:
+            raise RecordingError(f"{f.final}{PARTIAL}: close failed: {e}") from e
+        _publish_no_overwrite(f.final + PARTIAL, f.final)
 
     def flush(self) -> None:
         for f in self._open.values():
             f.handle.flush()
+            f.since_flush = 0
 
     def close(self) -> None:
+        """Publish every open file; report the first failure after trying them all."""
+        errors = []
         for symbol in list(self._open):
-            self._publish(symbol)
+            try:
+                self._publish(symbol)
+            except RecordingError as e:
+                errors.append(e)
+        if errors:
+            raise errors[0]
+
+    def abort(self) -> None:
+        """Close without publishing: the `.partial` files stay for recover_partial()."""
+        for symbol in list(self._open):
+            f = self._open.pop(symbol)
+            try:
+                self._close_handles(f)
+            except OSError:
+                pass  # the partial file keeps whatever reached the disk
 
 
 def _iter_lines(path: str) -> Iterator[Tuple[int, str]]:
@@ -162,18 +223,32 @@ def read_recording(path: str) -> Tuple[RecordingHeader, Iterator[MarketEvent]]:
         raise RecordingError(f"{path}: bad header ({e})") from e
 
     def events() -> Iterator[MarketEvent]:
+        count = 0
         for n, text in lines:
             d = _parse(path, n, text)
             try:
-                yield event_from_dict(d)
+                event = event_from_dict(d)
             except (KeyError, ValueError, TypeError) as e:
                 raise RecordingError(f"{path}: line {n} is not a valid event ({e})") from e
+            if count == 0 and not isinstance(event, BookSnapshot):
+                raise RecordingError(f"{path}: line {n}: the first event is not a snapshot")
+            if event.source.simulated != header.simulated:
+                raise RecordingError(f"{path}: line {n}: simulated flag contradicts the header")
+            count += 1
+            yield event
+        if count == 0:
+            raise RecordingError(f"{path}: no events after the header")
 
     return header, events()
 
 
 def recover_partial(path: str) -> str:
-    """Copy every complete line of a crashed `.partial` file into its final name."""
+    """Publish every complete line of a crashed `.partial` file under its final name.
+
+    Needs the header and at least one complete first snapshot; otherwise the
+    partial file is kept untouched. Works through a `.recovering` temp file so
+    an interrupted recovery can simply be retried.
+    """
     if not path.endswith(PARTIAL):
         raise RecordingError(f"{path} is not a partial file")
     final = path[: -len(PARTIAL)]
@@ -184,13 +259,24 @@ def recover_partial(path: str) -> str:
         for number, line in _iter_lines(path):
             if not line.endswith("\n"):
                 break
-            json.loads(line)
+            obj = json.loads(line)
+            if number == 1 and (obj.get("kind") != "header" or obj.get("format_version") != FORMAT_VERSION):
+                raise RecordingError(f"{path}: no valid header")
+            if number == 2 and obj.get("kind") not in ("snapshot", "resync_snapshot"):
+                raise RecordingError(f"{path}: the first event is not a snapshot")
             kept.append(line)
-    except (RecordingError, json.JSONDecodeError):
-        pass  # everything after the first damaged point is lost by definition
-    if not kept:
-        raise RecordingError(f"{path}: nothing recoverable")
-    with gzip.open(final, "wt", encoding="utf-8") as out:
+    except json.JSONDecodeError:
+        pass  # everything after the first damaged line is lost by definition
+    except RecordingError as e:
+        if "truncated" not in str(e):
+            raise
+    if len(kept) < 2:
+        raise RecordingError(f"{path}: no complete snapshot to recover; partial file kept")
+    temp = final + RECOVERING
+    if os.path.exists(temp):
+        os.remove(temp)  # left by an earlier interrupted recovery
+    with gzip.open(temp, "wt", encoding="utf-8") as out:
         out.writelines(kept)
+    _publish_no_overwrite(temp, final)
     os.remove(path)
     return final
