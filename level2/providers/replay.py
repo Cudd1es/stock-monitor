@@ -57,6 +57,9 @@ class ReplayProvider(MarketDataProvider):
             if first:
                 granularity, scope, first = snap.source.granularity, snap.source.sequence_scope, False
             self.depth[header.symbol] = max(self.depth.get(header.symbol, 0), len(snap.bids), len(snap.asks))
+        if scope is SequenceScope.PER_CHANNEL and len(self.headers) > 1:
+            raise ValueError("per_channel recordings are written one file per symbol; their shared sequence "
+                             "order cannot be rebuilt reliably, so they are replayed one symbol at a time")
         self._caps = Capabilities(granularity=granularity, max_depth=max(self.depth.values(), default=0),
                                   max_symbols=None, sequence_scope=scope, has_exchange_time=True,
                                   has_trade_aggressor=True, live=False)

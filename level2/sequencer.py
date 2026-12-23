@@ -86,7 +86,8 @@ class Sequencer:
                 if dom.scope is SequenceScope.PER_CHANNEL and not dom.resyncing and dom.last_seq is not None:
                     # the existing symbols are in sync up to the domain's last sequence
                     for other in dom.symbols:
-                        dom.snap_seq[other] = dom.last_seq
+                        # keep coverage from an earlier snapshot that is ahead of the domain
+                        dom.snap_seq[other] = max(dom.last_seq, dom.skip_through.get(other, dom.last_seq))
                 dom.resyncing.add(symbol)  # nothing is known until a snapshot arrives
             dom.symbols.add(symbol)
         self._domain_of[symbol] = key
@@ -108,15 +109,15 @@ class Sequencer:
             return SeqOutcome(dropped="stale_epoch")
         self.register(event.symbol, event.source)
         dom = self._domains[self._domain_of[event.symbol]]
-        if dom.scope is SequenceScope.NONE or event.time.sequence is None:
-            return SeqOutcome(apply=(event,))
-
         before = set(dom.resyncing)
+        # epochs apply to every domain, including ones without sequence numbers (e.g. replayed recordings)
         if epoch < dom.epoch:
             return SeqOutcome(dropped="stale_epoch")
         if epoch > dom.epoch:
             dom.epoch = epoch
             dom.reset()
+        if dom.scope is SequenceScope.NONE or event.time.sequence is None:
+            return SeqOutcome(apply=(event,))
 
         if isinstance(event, BookSnapshot):
             out = self._on_snapshot(dom, event)

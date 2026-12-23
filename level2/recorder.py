@@ -14,6 +14,7 @@ import gzip
 import io
 import json
 import os
+import tempfile
 import zlib
 from dataclasses import dataclass
 from datetime import datetime
@@ -74,7 +75,12 @@ def _publish_no_overwrite(src: str, dst: str) -> None:
         os.link(src, dst)
     except FileExistsError:
         raise RecordingError(f"{dst} already exists; refusing to overwrite (kept {src})")
-    os.remove(src)
+    except OSError as e:
+        raise RecordingError(f"cannot publish {src} as {dst}: {e}") from e
+    try:
+        os.remove(src)
+    except OSError as e:
+        raise RecordingError(f"published {dst} but could not remove {src}: {e}") from e
 
 
 class Recorder:
@@ -247,7 +253,7 @@ def recover_partial(path: str) -> str:
 
     Needs the header and at least one complete first snapshot; otherwise the
     partial file is kept untouched. Works through a `.recovering` temp file so
-    an interrupted recovery can simply be retried.
+    an interrupted recovery can simply be retried; each attempt uses its own temp file.
     """
     if not path.endswith(PARTIAL):
         raise RecordingError(f"{path} is not a partial file")
@@ -272,11 +278,14 @@ def recover_partial(path: str) -> str:
             raise
     if len(kept) < 2:
         raise RecordingError(f"{path}: no complete snapshot to recover; partial file kept")
-    temp = final + RECOVERING
-    if os.path.exists(temp):
-        os.remove(temp)  # left by an earlier interrupted recovery
-    with gzip.open(temp, "wt", encoding="utf-8") as out:
-        out.writelines(kept)
-    _publish_no_overwrite(temp, final)
+    # a temp file of our own, so a concurrent or earlier recovery is never touched
+    fd, temp = tempfile.mkstemp(prefix=os.path.basename(final) + RECOVERING + "-", dir=os.path.dirname(final) or ".")
+    try:
+        with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb") as gz:
+            gz.write("".join(kept).encode("utf-8"))
+        _publish_no_overwrite(temp, final)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
     os.remove(path)
     return final

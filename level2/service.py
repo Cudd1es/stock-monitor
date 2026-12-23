@@ -12,13 +12,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import signal
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, Iterator, Optional, Sequence, Set, Tuple
 
 from level2.config import Level2Config, load_level2_config
-from level2.models import BookSnapshot, Granularity, MarketEvent, PriceScale, RunMode
+from level2.models import BookSnapshot, Granularity, MarketEvent, PriceScale, QualityStatus, RunMode
 from level2.providers.base import MarketDataProvider, ProviderDisconnected
 from level2.recorder import Recorder, RecordingError, read_recording
 from level2.tracker import BookTracker
@@ -62,6 +63,10 @@ class ServiceStats:
     resubscribes: int = 0
     rejected_symbols: Tuple[str, ...] = ()
     granted_depth: Dict[str, int] = field(default_factory=dict)
+    snapshot_requests_abandoned: Dict[str, int] = field(default_factory=dict)
+
+
+MAX_SNAPSHOT_REQUESTS = 3  # per symbol, until it is in sync again
 
 
 class _Reconnect(Exception):
@@ -126,9 +131,23 @@ class _Session:
         self.timeout_s = timeout_s
         self.live = provider.capabilities().live
         self.awaiting_record_snapshot: Set[str] = set()
+        self.requests: Dict[str, int] = {}
 
     async def _snapshot(self, symbol: str) -> BookSnapshot:
         return await _guard(self.provider.request_snapshot(symbol), self.stop, self.timeout_s, "snapshot request")
+
+    async def _resync(self, symbol: str) -> None:
+        """Request a snapshot, at most MAX_SNAPSHOT_REQUESTS times until the symbol is in sync."""
+        count = self.requests.get(symbol, 0)
+        if count >= MAX_SNAPSHOT_REQUESTS:
+            return
+        self.requests[symbol] = count + 1
+        if count + 1 == MAX_SNAPSHOT_REQUESTS:
+            # the last try; if it is unusable too, the symbol stays unavailable rather than looping
+            self.stats.snapshot_requests_abandoned[symbol] = self.stats.snapshot_requests_abandoned.get(symbol, 0) + 1
+            log.error("giving up on snapshots after repeated failures; symbol stays unavailable",
+                      extra={"symbol": symbol, "provider": self.provider.name, "attempts": MAX_SNAPSHOT_REQUESTS})
+        await self.handle(await self._snapshot(symbol))
 
     async def handle(self, event: MarketEvent) -> None:
         out = self.tracker.on_event(event)
@@ -150,8 +169,11 @@ class _Session:
             log.info("resync needed", extra={"symbol": symbol, "provider": self.provider.name,
                                              "sequence": event.time.sequence})
             if self.live:
-                await self.handle(await self._snapshot(symbol))
+                await self._resync(symbol)
             # recorded sources replay their recorded resync snapshot instead
+        if not self.tracker.sequencer.is_resyncing(event.symbol) and self.tracker.quality(event.symbol, 0).status \
+                is not QualityStatus.UNAVAILABLE:
+            self.requests.pop(event.symbol, None)  # in sync again: allow future resyncs
 
 
 async def _close(provider: MarketDataProvider) -> None:
@@ -180,6 +202,7 @@ async def run_service(provider_factory: Callable[[], MarketDataProvider], config
             tracker.begin_epoch(epoch)
         provider = provider_factory()
         provider.connection_epoch = epoch
+        closed = False
         try:
             await _guard(provider.connect(), stop, heartbeat_s, "connect")
             caps = provider.capabilities()
@@ -226,7 +249,8 @@ async def run_service(provider_factory: Callable[[], MarketDataProvider], config
         except _Stopped:
             return stats
         except (ProviderDisconnected, OSError, _Reconnect) as e:
-            await _close(provider)
+            await _close(provider)  # close before the backoff wait, not after it
+            closed = True
             if not provider.capabilities().live:
                 log.error("recorded source failed; not reconnecting", extra={"reason": str(e)})
                 return stats
@@ -237,7 +261,8 @@ async def run_service(provider_factory: Callable[[], MarketDataProvider], config
                                                "delay_s": delay, "epoch": epoch})
             await _sleep_or_stop(sleep, delay, stop)
         finally:
-            await _close(provider)
+            if not closed:
+                await _close(provider)
     return stats
 
 
@@ -309,12 +334,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     async def go() -> ServiceStats:
         stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)  # Ctrl+C stops cleanly and publishes recordings
+            except (NotImplementedError, RuntimeError):  # e.g. Windows event loops
+                pass
         if args.seconds is not None:
-            asyncio.get_running_loop().call_later(args.seconds, stop.set)
+            loop.call_later(args.seconds, stop.set)
         return await run_service(run.factory, config, tracker, recorder, ReconnectPolicy.from_config(config), stop)
 
     try:
         stats = asyncio.run(go())
+    except KeyboardInterrupt:  # platforms without loop signal handlers
+        stats = ServiceStats()
     except RecordingError as e:
         log.error("recording failed; partial files kept for recover_partial()", extra={"reason": str(e)})
         if recorder is not None:

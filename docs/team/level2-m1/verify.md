@@ -75,3 +75,30 @@
 - **触发方式**：用 `price_tick: 0.0001` 录制包含 sub-penny 价位的文件，再用 `price_tick: 0.01` 的配置回放该文件。
 - **预期结果**：按 `docs/level2/m0/04-architecture.md` 第 9 节 R2（“写在录制文件头里，回放时从文件头读取”），回放应以录制文件头里的 `price_tick` 作为该股票的刻度（或在不一致时显式报错）。
 - **实际结果**：`ReplayProvider.connect()` 将文件头保存到 `self.headers` 后未向下传递，`BookTracker` 始终使用 `config.price_tick` 初始化 `PriceScale`。
+
+
+---
+
+## 第 2 轮复查
+
+- 复查范围：仅复查第 1 轮提出的 3 条建议、全量测试套件与仓库外临时目录 CLI 录制/回放验证。
+- 复查提交：`24c199e`（及回应文档 `3471525` `docs/team/level2-m1/response.md`）
+- 复查结论：**3 条建议均已修复并通过，全量测试与手工 CLI 录制/回放均通过，无新增问题。**
+
+### 一、第 1 轮 3 条建议逐条复查
+
+| 建议 | 结论 | 验证依据（代码、命令与关键输出） |
+|---|---|---|
+| 1. CLI 回放结束日志使用墙钟导致误报 `status=stale` | 通过 | 已核查 `level2/service.py:249-269, 326-331`：`_build()` 返回包含回放 `clock.now_ns` 的 `_Run`，`main()` 以 `run.now_ns()` 计算 `final quality` 并附带 `run_mode` 与 `simulated` 字段。<br>命令：`conda run -n stock python -m pytest -v tests/level2/test_l2_review_fixes.py -k "test_f3 or test_f4 or test_f5"`<br>输出：`test_f4_replay_at_real_speed_is_complete PASSED`、`test_f4_cli_replay_reports_quality_in_replay_time PASSED`（断言回放历史时间录制文件输出 `status == "ok"`、`run_mode == "replay"`、`simulated is True`）。手工 CLI 复测亦输出 `status=ok`（见下表）。 |
+| 2. `BookTracker` 层缺少对 `stale_epoch_dropped` 的单元测试断言 | 通过 | 已核查 `tests/level2/test_l2_review_fixes.py:103-122`：`test_f3_old_epoch_dropped_even_without_sequence` 与 `test_f3_old_epoch_dropped_before_new_epoch_arrives` 均在 `BookTracker.begin_epoch(1)` 后投喂旧 epoch 事件并直接断言 `t.quality("AAA", 0).stale_epoch_dropped == 1`。<br>命令：同上 `-k "test_f3 or test_f4 or test_f5"`<br>输出：`test_f3_old_epoch_dropped_even_without_sequence PASSED`、`test_f3_old_epoch_dropped_before_new_epoch_arrives PASSED`、`test_f3_service_announces_new_epoch_to_tracker PASSED`。 |
+| 3. 回放路径未按 R2 使用录制文件头里的 `price_tick` | 通过 | 已核查 `level2/providers/replay.py:67-69`（`ReplayProvider.price_scale()` 读取 `header.price_tick`）、`level2/service.py:199-201`（订阅后调用 `tracker.set_scale()`）与 `level2/tracker.py:59-63`（按股票保存 `PriceScale`）；`tests/level2/test_l2_review_fixes.py:164-168` 用 `0.0001` 录制 `0.5001` 价位并在 `price_tick=0.01` 配置下回放成功。<br>命令：同上 `-k "test_f3 or test_f4 or test_f5"`<br>输出：`test_f5_replay_uses_recorded_price_tick PASSED`（总计 `6 passed, 25 deselected in 0.26s`）。 |
+
+### 二、全量回归与手工 CLI 录制/回放复测
+
+| 检查项 | 结论 | 执行命令 | 关键输出 |
+|---|---|---|---|
+| 全量测试套件 | 通过 | `conda run -n stock python -m pytest -q tests` | `349 passed in 2.40s`（较第 1 轮新增 31 项回归测试，0 失败） |
+| CLI `mock` 录制 2 秒（仓库外 `/tmp/l2_qa_verify_r2`） | 通过 | `conda run -n stock python -m level2.service --config /tmp/l2_qa_verify_r2/mock.yaml --seconds 2` | 退出码 `0`；日志：`final quality duplicates=0 gaps=0 run_mode=mock simulated=True status=ok symbol=MSFT`、`status=ok symbol=TSLA`、`stopped events=1300 reconnects=0 resyncs=0 run_mode=mock simulated=True`；生成 `2026-12-23/MSFT.jsonl.gz`（649 行，文件头 `"simulated":true`）与 `TSLA.jsonl.gz`（653 行，文件头 `"simulated":true`）。 |
+| CLI `replay` 回放录制文件（间隔约 21 秒后、`stale_after_ms: 500`） | 通过 | `conda run -n stock python -m level2.service --config /tmp/l2_qa_verify_r2/replay.yaml --replay /tmp/l2_qa_verify_r2/rec/2026-12-23/MSFT.jsonl.gz` | 退出码 `0`；日志：`final quality duplicates=0 gaps=0 run_mode=replay simulated=True status=ok symbol=MSFT`、`stopped events=648 reconnects=0 resyncs=0 run_mode=replay simulated=True`（不再误报 `status=stale`，回放事件数 648 与文件行数 649 - 1 完全一致）。 |
+
+临时目录 `/tmp/l2_qa_verify_r2` 已在复测完成后清理。

@@ -339,7 +339,8 @@ def test_f9_publish_never_overwrites(tmp_path):
         f.write(b"someone else's file")
     with pytest.raises(RecordingError):
         rec.close()
-    assert open(final, "rb").read() == b"someone else's file"
+    with open(final, "rb") as f:
+        assert f.read() == b"someone else's file"
     assert os.path.exists(final + ".partial")
 
 
