@@ -1,0 +1,58 @@
+"""Provider-agnostic interface. Reconnects, backoff and heartbeats live in service.py."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import AsyncIterator, List, Optional, Sequence, Tuple
+
+from level2.models import BookSnapshot, Granularity, MarketEvent, SequenceScope
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    granularity: Granularity
+    max_depth: int
+    max_symbols: Optional[int]
+    sequence_scope: SequenceScope
+    has_exchange_time: bool
+    has_trade_aggressor: bool
+
+
+@dataclass(frozen=True)
+class SubscriptionResult:
+    symbol: str
+    accepted: bool
+    depth_granted: int
+    venues: Tuple[str, ...]
+    reason: Optional[str] = None
+
+
+class ProviderDisconnected(Exception):
+    """The provider's stream dropped; the service decides whether to reconnect."""
+
+
+class MarketDataProvider(ABC):
+    name: str = "abstract"
+    # Set by the service before connect(); stamped on every event so the
+    # sequencer can drop late packets from an older connection.
+    connection_epoch: int = 0
+
+    @abstractmethod
+    def capabilities(self) -> Capabilities: ...
+
+    @abstractmethod
+    async def connect(self) -> None: ...
+
+    @abstractmethod
+    async def subscribe(self, symbols: Sequence[str], depth: int) -> List[SubscriptionResult]: ...
+
+    @abstractmethod
+    def events(self) -> AsyncIterator[MarketEvent]:
+        """Yield events until the stream ends; raise ProviderDisconnected if it drops."""
+
+    @abstractmethod
+    async def request_snapshot(self, symbol: str) -> BookSnapshot:
+        """Return the current book with is_resync=True."""
+
+    @abstractmethod
+    async def close(self) -> None: ...
