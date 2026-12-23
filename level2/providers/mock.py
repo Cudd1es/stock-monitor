@@ -53,7 +53,8 @@ class MockMarketDataProvider(MarketDataProvider):
 
     def __init__(self, seed: int, n_events: int, max_symbols: int = 50, max_depth: int = 10,
                  start_ns: int = 1_700_000_000_000_000_000, step_ns: int = 1_000_000,
-                 faults: MockFaults = MockFaults(), clock: Optional[Callable[[], int]] = None):
+                 faults: MockFaults = MockFaults(), clock: Optional[Callable[[], int]] = None,
+                 interval_s: float = 0.0):
         self.seed = seed
         self.n_events = n_events
         self.max_symbols = max_symbols
@@ -62,6 +63,7 @@ class MockMarketDataProvider(MarketDataProvider):
         self.step_ns = step_ns
         self.faults = faults
         self.clock = clock
+        self.interval_s = interval_s  # real pause between events; 0 just yields to the loop
         self.connection_epoch = 0
         self.last_event_ns = start_ns
         self._symbols: List[str] = []
@@ -169,7 +171,7 @@ class MockMarketDataProvider(MarketDataProvider):
                 check_disconnect()
                 yield event
                 sent += 1
-            await asyncio.sleep(0)
+            await asyncio.sleep(self.interval_s)
 
     async def request_snapshot(self, symbol: str) -> BookSnapshot:
         if symbol not in self._state:

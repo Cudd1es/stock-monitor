@@ -16,6 +16,9 @@ class Capabilities:
     sequence_scope: SequenceScope
     has_exchange_time: bool
     has_trade_aggressor: bool
+    # False for recorded sources: they cannot produce a fresh snapshot or
+    # reconnect, so the service waits for recorded resync snapshots instead.
+    live: bool = True
 
 
 @dataclass(frozen=True)
